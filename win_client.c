@@ -4,7 +4,7 @@
 static void print_error(const char* s) {
     DWORD error_code = GetLastError();
     char buffer[256];
-    DWORD size = FormatMessageA(
+    FormatMessageA(
         FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_MAX_WIDTH_MASK,
         NULL,
         error_code,

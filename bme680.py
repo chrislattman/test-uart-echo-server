@@ -12,31 +12,39 @@ I2C wiring:  VIN->3V3 (pin 1), GND->GND (pin 6), SCK->SCL (pin 5), SDI->SDA (pin
              SDO selects the address: GND = 0x76, 3V3 = 0x77. Leave CS unconnected or tied to 3V3.
 SPI wiring:  VIN->3V3 (pin 1), GND->GND (pin 6), SCK->SCLK (pin 23),
              SDI->MOSI (pin 19), SDO->MISO (pin 21), CS->CE0 (pin 24)
+
+Every register address, bit and constant below comes from the Bosch BME680
+datasheet, BST-BME680-DS001-09, revision 1.9 (February 2024):
+https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bme680-ds001.pdf
+The comments cite its section and table numbers ("DS 5.3.1.6" = section
+5.3.1.6). Table 20 (section 5.2, "Memory map") lists all registers in one place.
 """
 
 import argparse
 import struct
 import time
 
-CHIP_ID = 0x61
+CHIP_ID = 0x61  # DS 5.3.1.6 "Chip id"
 
-REG_CHIP_ID = 0xD0
-REG_RESET = 0xE0
-REG_STATUS = 0x73  # SPI page select (bit 4); readable from both SPI pages
-REG_CTRL_GAS_1 = 0x71
-REG_CTRL_HUM = 0x72
-REG_CTRL_MEAS = 0x74
-REG_MEAS_STATUS = 0x1D  # followed by pressure, temperature, humidity data
+REG_CHIP_ID = 0xD0  # DS 5.3.1.6
+REG_RESET = 0xE0  # DS 5.3.1.5 "Reset"
+REG_STATUS = 0x73  # DS 5.3.1.4: spi_mem_page is bit 4; reachable from both SPI pages
+REG_CTRL_GAS_1 = 0x71  # DS 5.3.3.6: run_gas is bit 4
+REG_CTRL_HUM = 0x72  # DS 5.3.2.1: osrs_h is bits 2:0
+REG_CTRL_MEAS = 0x74  # DS 5.3.2.2 / 5.3.1.3: osrs_t bits 7:5, osrs_p bits 4:2, mode bits 1:0
+REG_MEAS_STATUS = 0x1D  # DS 5.3.5.1; data follows: press 0x1F-0x21, temp 0x22-0x24, hum 0x25-0x26 (DS 5.3.4)
 
-SOFT_RESET_CMD = 0xB6
-NEW_DATA = 0x80
+SOFT_RESET_CMD = 0xB6  # DS 5.3.1.5
+NEW_DATA = 0x80  # DS 5.3.5.1: new_data_0 is bit 7 of meas_status_0
 
+# Oversampling codes (DS 5.3.2.1-5.3.2.3) and the forced mode code (DS 5.3.1.3)
 OSRS_X1 = 0b001
 OSRS_X2 = 0b010
 MODE_FORCED = 0b01
 
 
 class I2CBus:
+    # DS 6.2: the address is 0x76 with SDO tied to GND, 0x77 with SDO tied to VDDIO.
     def __init__(self, bus=1, addr=0x77):
         from smbus2 import SMBus
 
@@ -60,6 +68,9 @@ class SPIBus:
     pages: page 0 holds 0x80-0xFF and page 1 holds 0x00-0x7F. Bit 4 of the
     status register (0x73) selects the page. Bit 7 of the address byte is 1
     for a read and 0 for a write.
+
+    See DS 5.1 and Table 19 for paging, DS 6.3 for the SPI framing (it
+    accepts SPI modes 0 and 3), and DS 6.1 for how CS picks the interface.
     """
 
     def __init__(self, bus=0, device=0, speed_hz=1_000_000):
@@ -113,6 +124,7 @@ class BME680:
         self._read_calibration()
 
     def _read_calibration(self):
+        # Addresses: DS Table 11 (temperature) and Table 13 (humidity).
         c1 = self.bus.read(0x8A, 3)   # par_t2 (0x8A-0x8B), par_t3 (0x8C)
         c2 = self.bus.read(0xE1, 10)  # humidity coefficients, then par_t1 (0xE9-0xEA)
 
@@ -140,6 +152,8 @@ class BME680:
         else:
             raise TimeoutError("BME680 measurement did not complete")
 
+        # DS 5.3.4.2-5.3.4.3: temperature is 20 bits (msb, lsb, top 4 bits of xlsb),
+        # humidity 16 bits.
         temp_adc = (data[5] << 12) | (data[6] << 4) | (data[7] >> 4)
         hum_adc = (data[8] << 8) | data[9]
 
@@ -147,7 +161,8 @@ class BME680:
         humidity = self._compensate_humidity(hum_adc, temperature)
         return temperature, humidity
 
-    # Floating-point compensation formulas from the BME680 datasheet.
+    # Floating-point compensation formulas: DS 3.3.1 "Temperature measurement"
+    # and DS 3.3.3 "Humidity measurement".
     def _compensate_temperature(self, temp_adc):
         var1 = (temp_adc / 16384.0 - self.par_t1 / 1024.0) * self.par_t2
         var2 = (temp_adc / 131072.0 - self.par_t1 / 8192.0) ** 2 * (self.par_t3 * 16.0)

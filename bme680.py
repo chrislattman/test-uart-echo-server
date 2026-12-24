@@ -185,7 +185,8 @@ def main():
         print(f"BME680 found over {args.interface.upper()}. Ctrl+C to stop.")
         while True:
             temperature, humidity = sensor.read()
-            print(f"Temperature: {temperature:6.2f} °C   Humidity: {humidity:6.2f} %")
+            fahrenheit = temperature * 9 / 5 + 32
+            print(f"Temperature: {fahrenheit:6.2f} °F   Humidity: {humidity:6.2f} %")
             time.sleep(args.interval)
     except KeyboardInterrupt:
         pass

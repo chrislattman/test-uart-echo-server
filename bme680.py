@@ -23,6 +23,7 @@ The comments cite its section and table numbers ("DS 5.3.1.6" = section
 import argparse
 import struct
 import time
+from typing import Protocol
 
 CHIP_ID = 0x61  # DS 5.3.1.6 "Chip id"
 
@@ -43,21 +44,29 @@ OSRS_X2 = 0b010
 MODE_FORCED = 0b01
 
 
+class Bus(Protocol):
+    """What BME680 needs from a bus: register reads and writes."""
+
+    def read(self, reg: int, length: int) -> bytes: ...
+    def write(self, reg: int, value: int) -> None: ...
+    def close(self) -> None: ...
+
+
 class I2CBus:
     # DS 6.2: the address is 0x76 with SDO tied to GND, 0x77 with SDO tied to VDDIO.
-    def __init__(self, bus=1, addr=0x77):
+    def __init__(self, bus: int = 1, addr: int = 0x77) -> None:
         from smbus2 import SMBus
 
         self.bus = SMBus(bus)
         self.addr = addr
 
-    def read(self, reg, length):
+    def read(self, reg: int, length: int) -> bytes:
         return bytes(self.bus.read_i2c_block_data(self.addr, reg, length))
 
-    def write(self, reg, value):
+    def write(self, reg: int, value: int) -> None:
         self.bus.write_byte_data(self.addr, reg, value)
 
-    def close(self):
+    def close(self) -> None:
         self.bus.close()
 
 
@@ -73,44 +82,44 @@ class SPIBus:
     accepts SPI modes 0 and 3), and DS 6.1 for how CS picks the interface.
     """
 
-    def __init__(self, bus=0, device=0, speed_hz=1_000_000):
+    def __init__(self, bus: int = 0, device: int = 0, speed_hz: int = 1_000_000) -> None:
         import spidev
 
         self.spi = spidev.SpiDev()
         self.spi.open(bus, device)
         self.spi.mode = 0
         self.spi.max_speed_hz = speed_hz
-        self.page = None
+        self.page: int | None = None
 
-    def _raw_read(self, addr, length):
+    def _raw_read(self, addr: int, length: int) -> bytes:
         return bytes(self.spi.xfer2([addr | 0x80] + [0] * length)[1:])
 
-    def _raw_write(self, addr, value):
+    def _raw_write(self, addr: int, value: int) -> None:
         self.spi.xfer2([addr & 0x7F, value])
 
-    def _select_page(self, reg):
+    def _select_page(self, reg: int) -> None:
         page = 0 if reg >= 0x80 else 1
         if page != self.page:
             status = self._raw_read(REG_STATUS, 1)[0]
             self._raw_write(REG_STATUS, (status & ~0x10) | (page << 4))
             self.page = page
 
-    def read(self, reg, length):
+    def read(self, reg: int, length: int) -> bytes:
         self._select_page(reg)
         return self._raw_read(reg & 0x7F, length)
 
-    def write(self, reg, value):
+    def write(self, reg: int, value: int) -> None:
         self._select_page(reg)
         self._raw_write(reg & 0x7F, value)
         if reg == REG_RESET and value == SOFT_RESET_CMD:
             self.page = 0  # a reset returns the sensor to page 0
 
-    def close(self):
+    def close(self) -> None:
         self.spi.close()
 
 
 class BME680:
-    def __init__(self, bus):
+    def __init__(self, bus: Bus) -> None:
         self.bus = bus
 
         chip_id = bus.read(REG_CHIP_ID, 1)[0]
@@ -123,21 +132,26 @@ class BME680:
         time.sleep(0.01)
         self._read_calibration()
 
-    def _read_calibration(self):
+    def _read_calibration(self) -> None:
         # Addresses: DS Table 11 (temperature) and Table 13 (humidity).
         c1 = self.bus.read(0x8A, 3)   # par_t2 (0x8A-0x8B), par_t3 (0x8C)
         c2 = self.bus.read(0xE1, 10)  # humidity coefficients, then par_t1 (0xE9-0xEA)
 
+        self.par_t2: int
+        self.par_t3: int
         self.par_t2, self.par_t3 = struct.unpack("<hb", c1)
-        self.par_t1 = struct.unpack("<H", c2[8:10])[0]
+        self.par_t1: int = struct.unpack("<H", c2[8:10])[0]
 
-        self.par_h1 = (c2[2] << 4) | (c2[1] & 0x0F)
-        self.par_h2 = (c2[0] << 4) | (c2[1] >> 4)
+        self.par_h1: int = (c2[2] << 4) | (c2[1] & 0x0F)
+        self.par_h2: int = (c2[0] << 4) | (c2[1] >> 4)
+        self.par_h3: int
+        self.par_h4: int
+        self.par_h5: int
         self.par_h3, self.par_h4, self.par_h5 = struct.unpack("<bbb", c2[3:6])
-        self.par_h6 = c2[6]
-        self.par_h7 = struct.unpack("<b", c2[7:8])[0]
+        self.par_h6: int = c2[6]
+        self.par_h7: int = struct.unpack("<b", c2[7:8])[0]
 
-    def read(self):
+    def read(self) -> tuple[float, float]:
         """Take one forced-mode measurement. Returns (temperature_C, humidity_%)."""
         self.bus.write(REG_CTRL_GAS_1, 0x00)  # gas sensor off
         self.bus.write(REG_CTRL_HUM, OSRS_X1)
@@ -163,13 +177,13 @@ class BME680:
 
     # Floating-point compensation formulas: DS 3.3.1 "Temperature measurement"
     # and DS 3.3.3 "Humidity measurement".
-    def _compensate_temperature(self, temp_adc):
+    def _compensate_temperature(self, temp_adc: int) -> float:
         var1 = (temp_adc / 16384.0 - self.par_t1 / 1024.0) * self.par_t2
         var2 = (temp_adc / 131072.0 - self.par_t1 / 8192.0) ** 2 * (self.par_t3 * 16.0)
         t_fine = var1 + var2
         return t_fine / 5120.0
 
-    def _compensate_humidity(self, hum_adc, temp_comp):
+    def _compensate_humidity(self, hum_adc: int, temp_comp: float) -> float:
         var1 = hum_adc - (self.par_h1 * 16.0 + (self.par_h3 / 2.0) * temp_comp)
         var2 = var1 * (
             (self.par_h2 / 262144.0)
@@ -185,7 +199,7 @@ class BME680:
         return min(max(humidity, 0.0), 100.0)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("interface", choices=["i2c", "spi"])
     parser.add_argument("--addr", type=lambda s: int(s, 0), default=0x77,
@@ -194,7 +208,7 @@ def main():
                         help="seconds between readings (default 1)")
     args = parser.parse_args()
 
-    bus = I2CBus(addr=args.addr) if args.interface == "i2c" else SPIBus()
+    bus: Bus = I2CBus(addr=args.addr) if args.interface == "i2c" else SPIBus()
     try:
         sensor = BME680(bus)
         print(f"BME680 found over {args.interface.upper()}. Ctrl+C to stop.")

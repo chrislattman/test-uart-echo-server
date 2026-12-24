@@ -1,0 +1,197 @@
+"""Read temperature and humidity from a Bosch BME680 over I2C or SPI.
+
+Usage (on the Raspberry Pi):
+    python3 bme680.py i2c            # address 0x77 (default)
+    python3 bme680.py i2c --addr 0x76
+    python3 bme680.py spi            # SPI bus 0, CE0
+
+The BME680 picks its interface at power-up: if CS is ever pulled low it locks
+into SPI mode until the next power cycle. So wire it for one bus at a time.
+
+I2C wiring:  VIN->3V3 (pin 1), GND->GND (pin 6), SCK->SCL (pin 5), SDI->SDA (pin 3)
+             SDO selects the address: GND = 0x76, 3V3 = 0x77. Leave CS unconnected or tied to 3V3.
+SPI wiring:  VIN->3V3 (pin 1), GND->GND (pin 6), SCK->SCLK (pin 23),
+             SDI->MOSI (pin 19), SDO->MISO (pin 21), CS->CE0 (pin 24)
+"""
+
+import argparse
+import struct
+import time
+
+CHIP_ID = 0x61
+
+REG_CHIP_ID = 0xD0
+REG_RESET = 0xE0
+REG_STATUS = 0x73  # SPI page select (bit 4); readable from both SPI pages
+REG_CTRL_GAS_1 = 0x71
+REG_CTRL_HUM = 0x72
+REG_CTRL_MEAS = 0x74
+REG_MEAS_STATUS = 0x1D  # followed by pressure, temperature, humidity data
+
+SOFT_RESET_CMD = 0xB6
+NEW_DATA = 0x80
+
+OSRS_X1 = 0b001
+OSRS_X2 = 0b010
+MODE_FORCED = 0b01
+
+
+class I2CBus:
+    def __init__(self, bus=1, addr=0x77):
+        from smbus2 import SMBus
+
+        self.bus = SMBus(bus)
+        self.addr = addr
+
+    def read(self, reg, length):
+        return bytes(self.bus.read_i2c_block_data(self.addr, reg, length))
+
+    def write(self, reg, value):
+        self.bus.write_byte_data(self.addr, reg, value)
+
+    def close(self):
+        self.bus.close()
+
+
+class SPIBus:
+    """SPI access to the BME680's split register map.
+
+    SPI addresses are only 7 bits, so the 256 registers are split into two
+    pages: page 0 holds 0x80-0xFF and page 1 holds 0x00-0x7F. Bit 4 of the
+    status register (0x73) selects the page. Bit 7 of the address byte is 1
+    for a read and 0 for a write.
+    """
+
+    def __init__(self, bus=0, device=0, speed_hz=1_000_000):
+        import spidev
+
+        self.spi = spidev.SpiDev()
+        self.spi.open(bus, device)
+        self.spi.mode = 0
+        self.spi.max_speed_hz = speed_hz
+        self.page = None
+
+    def _raw_read(self, addr, length):
+        return bytes(self.spi.xfer2([addr | 0x80] + [0] * length)[1:])
+
+    def _raw_write(self, addr, value):
+        self.spi.xfer2([addr & 0x7F, value])
+
+    def _select_page(self, reg):
+        page = 0 if reg >= 0x80 else 1
+        if page != self.page:
+            status = self._raw_read(REG_STATUS, 1)[0]
+            self._raw_write(REG_STATUS, (status & ~0x10) | (page << 4))
+            self.page = page
+
+    def read(self, reg, length):
+        self._select_page(reg)
+        return self._raw_read(reg & 0x7F, length)
+
+    def write(self, reg, value):
+        self._select_page(reg)
+        self._raw_write(reg & 0x7F, value)
+        if reg == REG_RESET and value == SOFT_RESET_CMD:
+            self.page = 0  # a reset returns the sensor to page 0
+
+    def close(self):
+        self.spi.close()
+
+
+class BME680:
+    def __init__(self, bus):
+        self.bus = bus
+
+        chip_id = bus.read(REG_CHIP_ID, 1)[0]
+        if chip_id != CHIP_ID:
+            raise RuntimeError(
+                f"Unexpected chip ID 0x{chip_id:02X} (expected 0x{CHIP_ID:02X}); check wiring"
+            )
+
+        bus.write(REG_RESET, SOFT_RESET_CMD)
+        time.sleep(0.01)
+        self._read_calibration()
+
+    def _read_calibration(self):
+        c1 = self.bus.read(0x8A, 3)   # par_t2 (0x8A-0x8B), par_t3 (0x8C)
+        c2 = self.bus.read(0xE1, 10)  # humidity coefficients, then par_t1 (0xE9-0xEA)
+
+        self.par_t2, self.par_t3 = struct.unpack("<hb", c1)
+        self.par_t1 = struct.unpack("<H", c2[8:10])[0]
+
+        self.par_h1 = (c2[2] << 4) | (c2[1] & 0x0F)
+        self.par_h2 = (c2[0] << 4) | (c2[1] >> 4)
+        self.par_h3, self.par_h4, self.par_h5 = struct.unpack("<bbb", c2[3:6])
+        self.par_h6 = c2[6]
+        self.par_h7 = struct.unpack("<b", c2[7:8])[0]
+
+    def read(self):
+        """Take one forced-mode measurement. Returns (temperature_C, humidity_%)."""
+        self.bus.write(REG_CTRL_GAS_1, 0x00)  # gas sensor off
+        self.bus.write(REG_CTRL_HUM, OSRS_X1)
+        # Writing ctrl_meas starts the measurement (pressure skipped).
+        self.bus.write(REG_CTRL_MEAS, (OSRS_X2 << 5) | MODE_FORCED)
+
+        for _ in range(100):
+            time.sleep(0.01)
+            data = self.bus.read(REG_MEAS_STATUS, 10)
+            if data[0] & NEW_DATA:
+                break
+        else:
+            raise TimeoutError("BME680 measurement did not complete")
+
+        temp_adc = (data[5] << 12) | (data[6] << 4) | (data[7] >> 4)
+        hum_adc = (data[8] << 8) | data[9]
+
+        temperature = self._compensate_temperature(temp_adc)
+        humidity = self._compensate_humidity(hum_adc, temperature)
+        return temperature, humidity
+
+    # Floating-point compensation formulas from the BME680 datasheet.
+    def _compensate_temperature(self, temp_adc):
+        var1 = (temp_adc / 16384.0 - self.par_t1 / 1024.0) * self.par_t2
+        var2 = (temp_adc / 131072.0 - self.par_t1 / 8192.0) ** 2 * (self.par_t3 * 16.0)
+        t_fine = var1 + var2
+        return t_fine / 5120.0
+
+    def _compensate_humidity(self, hum_adc, temp_comp):
+        var1 = hum_adc - (self.par_h1 * 16.0 + (self.par_h3 / 2.0) * temp_comp)
+        var2 = var1 * (
+            (self.par_h2 / 262144.0)
+            * (
+                1.0
+                + (self.par_h4 / 16384.0) * temp_comp
+                + (self.par_h5 / 1048576.0) * temp_comp * temp_comp
+            )
+        )
+        var3 = self.par_h6 / 16384.0
+        var4 = self.par_h7 / 2097152.0
+        humidity = var2 + (var3 + var4 * temp_comp) * var2 * var2
+        return min(max(humidity, 0.0), 100.0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("interface", choices=["i2c", "spi"])
+    parser.add_argument("--addr", type=lambda s: int(s, 0), default=0x77,
+                        help="I2C address (0x76 or 0x77, default 0x77)")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        help="seconds between readings (default 1)")
+    args = parser.parse_args()
+
+    bus = I2CBus(addr=args.addr) if args.interface == "i2c" else SPIBus()
+    try:
+        sensor = BME680(bus)
+        print(f"BME680 found over {args.interface.upper()}. Ctrl+C to stop.")
+        while True:
+            temperature, humidity = sensor.read()
+            print(f"Temperature: {temperature:6.2f} °C   Humidity: {humidity:6.2f} %")
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        bus.close()
+
+
+if __name__ == "__main__":
+    main()

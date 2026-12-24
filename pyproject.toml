@@ -6,3 +6,9 @@ requires-python = ">=3.11"
 dependencies = [
     "pyserial==3.5"
 ]
+
+[project.optional-dependencies]
+pi = [
+    "smbus2==0.6.1",
+    "spidev==3.8",
+]
